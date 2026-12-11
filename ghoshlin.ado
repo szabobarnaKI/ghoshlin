@@ -1,9 +1,10 @@
+*! version 1.4  06dec2026
 // program to perform competing risk adjustment on mi set data, 
 // according to Geskus method using inverse probability of censoring weights
 
 program define ghoshlin
 	version 16.1
-	syntax [anything] [if] [in], frame(string asis) failure(string) competing(string) [maxevents(integer 0) keep(varlist fv) matchonly(varlist fv) noEXPandfw *]
+	syntax [anything] [if] [in], frame(string asis) failure(string) competing(string) [maxevents(integer 0) keep(varlist fv) matchonly(varlist fv) noEXPandfw CENSStrata(varlist fv)]
 	local id="`_dta[st_id]'"
 	local tstop="`_dta[st_bt]'"
 	// weights declared to stset (fweight, pweight, ...): st_wv holds the weight
@@ -30,28 +31,9 @@ program define ghoshlin
 	// expandfw is ON by default and only applies to data stset with fweights; for
 	// any other data (no weights, pweights, ...) and for mi set data it is
 	// ignored. It is switched off with the option noexpandfw.
-	//
-	// Stata's syntax command names the macro of an option declared as
-	// "noEXPandfw" after the option WITHOUT the "no": the macro `expandfw'
-	// contains "noexpandfw" when the option was specified and nothing
-	// otherwise ([P] syntax). The positive form expandfw (a no-op, since it is
-	// the default) is therefore not declared, which would clash with that macro
-	// name, but accepted through the catch-all `options' macro.
-	local noexpand "`expandfw'"
-	local explicit ""
-	foreach o of local options {
-		if "`o'"=="expandfw" local explicit "expandfw"
-		else {
-			di as error "option `o' not allowed"
-			exit 198
-		}
-	}
-	if "`noexpand'"!="" & "`explicit'"!="" {
-		di as error "options expandfw and noexpandfw may not be combined."
-		exit 198
-	}
+	// syntax returns noEXPandfw in the macro `expandfw' (option name without "no")
 	local doexpand ""
-	if "`noexpand'"=="" & "`_dta[st_wt]'"=="fweight" {
+	if "`expandfw'"!="noexpandfw" & "`_dta[st_wt]'"=="fweight" {
 		if "`mi_set'"=="mi" {
 			di as text "(note: frequency weights are not expanded for mi set data)"
 		}
@@ -65,6 +47,9 @@ program define ghoshlin
 	
 	de_factorize `keep', local(keep)
 	de_factorize `matchonly', local(matchonly)
+	de_factorize `censstrata', local(censstrata)
+	local censstrata : list uniq censstrata
+	local n_cstrata 1
 
 	gettoken framename replace : frame, parse(", ")
 	local replace=subinstr("`replace'"," ","",.)
@@ -89,7 +74,46 @@ program define ghoshlin
 		drop if _st!=1
 		
 		// only observations that are stset and that should be used are kept
-		
+	}
+
+	// censstrata(): number the censoring strata 1, 2, ... (all 1 if the option
+	// is not used). The strata have to be nonmissing and constant within subject.
+	tempvar cstratum
+	local n_csmiss 0
+	local n_csvary 0
+	local n_st 0
+	quietly frame `framename': {
+		local n_st=_N
+		if "`censstrata'"=="" {
+			generate byte `cstratum'=1
+		}
+		else {
+			egen long `cstratum'=group(`censstrata')
+			count if `cstratum'==.
+			local n_csmiss=r(N)
+			sort `id' _t
+			count if `cstratum'!=`cstratum'[_n-1] & `id'==`id'[_n-1]
+			local n_csvary=r(N)
+			summarize `cstratum', meanonly
+			if r(N)>0 local n_cstrata=r(max)
+		}
+	}
+	if `n_st'==0 {
+		capture frame drop `framename'
+		error 2000
+	}
+	if `n_csmiss'>0 {
+		capture frame drop `framename'
+		di as error "missing values in censstrata(): `n_csmiss' observation(s) of the st sample"
+		exit 416
+	}
+	if `n_csvary'>0 {
+		capture frame drop `framename'
+		di as error "variables in censstrata() must be constant within each subject (`id')"
+		exit 198
+	}
+
+	quietly frame `framename': {
 		generate double _old_t=_t
 		generate double _old_t0=_t0
 		generate _old_fail=(`failure')
@@ -125,7 +149,7 @@ program define ghoshlin
 		replace `failure_event'=(`failure') if `time_max'==_t
 
 		keep if `time_max'==_t
-		keep `id' `time_max' `time_min' `time_w' `reachmaxevent' `terminal_event' `failure_event'
+		keep `id' `time_max' `time_min' `time_w' `reachmaxevent' `terminal_event' `failure_event' `cstratum'
 
 		// build the censoring-probability time grid and the inverse-probability-
 		// of-censoring weights entirely in Mata (ghoshlin_grid_weights, backed
@@ -137,13 +161,14 @@ program define ghoshlin
 		// `time_min', and follows the "event < censor < entry" tie order used
 		// by the reference Geskus-redistribution implementation. The grid
 		// (columns: time_max, at-risk count, censored count,
-		// 1-censored/at-risk, log-IPC increment) is kept entirely inside
+		// 1-censored/at-risk, log-IPC increment, censoring stratum; one
+		// block of rows per stratum of censstrata()) is kept entirely inside
 		// Mata's own workspace (an external Mata matrix, not a Stata
 		// matrix and not a temporary frame): with a large number of
 		// distinct censoring times, a genuine Stata matrix would be capped
 		// by matsize (798 in Stata/IC, 11,000 in SE/MP, regardless of how
 		// matsize is set), while a Mata matrix is bounded only by memory.
-		ghoshlin_grid_weights `time_max' `time_min' `terminal_event' `failure_event' `time_w'
+		ghoshlin_grid_weights `time_max' `time_min' `terminal_event' `failure_event' `time_w' `cstratum'
 
 		// reduce the dataset to subjects who need to remain in the risk set after a terminal event
 		keep if `reachmaxevent'==0 & `terminal_event'==1
@@ -153,7 +178,9 @@ program define ghoshlin
 		// pass (ghoshlin_expand_count, backed by ghoshlin_calc_expand_num)
 		// instead of one frame switch and risk-set scan per subject.
 		tempvar expand_num
-		ghoshlin_expand_count `time_max', gen(`expand_num')
+		ghoshlin_expand_count `time_max' `cstratum', gen(`expand_num')
+		// a terminal event at the very last follow-up time needs no rows
+		drop if `expand_num'==0
 
 		// expand and fill in the synthetic rows
 		expand =`expand_num'
@@ -167,7 +194,7 @@ program define ghoshlin
 		// replacing the previous per-row frlink/frget lookup against a
 		// temporary frame and the row-by-row cumulative-sum replace logic.
 		// id itself never enters Mata, so it may be numeric or string.
-		ghoshlin_fill_expanded `time_max' `expand_num' `newgrp', tstart(tstart) tstop(tstop) weight(weight_c)
+		ghoshlin_fill_expanded `time_max' `expand_num' `newgrp' `cstratum', tstart(tstart) tstop(tstop) weight(weight_c)
 		capture mata: ghoshlin_free_grid() // free the Mata-resident grid now that it has been fully consumed
 		drop if weight_c==.
 		// a subject's redistribution weight is relative to their own censoring
@@ -259,7 +286,7 @@ program define ghoshlin
 		if "`doexpand'"!="" {
 			capture assert _fw==int(_fw)
 			if _rc {
-				di as error "expandfw requires integer frequency weights."
+				di as error "expanding frequency weights requires integer weights (see option noexpandfw)."
 				error 198
 			}
 			replace weight_c=weight_c/_fw
@@ -279,6 +306,9 @@ program define ghoshlin
 	di as result "Database is {it:`mi_set' stset} for the outcome defined by the {it:failure()} option."
 	di as result _n "To stset the data for the failure event, use the following code:"
 	di as result "{it:`mi_set' stset tstop [pw=weight_c], failure(event==1) enter(tstart)}"
+	if "`censstrata'"!="" {
+		di as result "Censoring weights were estimated separately in `n_cstrata' strata defined by {it:`censstrata'}."
+	}
 	if "`doexpand'"!="" {
 		di as result "Frequency weights (fweight) were expanded into independent subjects; cluster on {it:repid}."
 	}
@@ -311,16 +341,17 @@ end
 //
 // Must be called with the per-subject frame (one row per id, containing
 // each subject's overall follow-up window and event status) as the current
-// frame. It requires five existing variables in that frame: the subject's
+// frame. It requires six existing variables in that frame: the subject's
 // last follow-up time ("time_max"), the subject's stset entry/left-
 // truncation time ("time_min"), an indicator for ever having a terminal/
-// competing event, the failure-event indicator at that last time, and the
+// competing event, the failure-event indicator at that last time, the
 // subject's stset weight (fweight/pweight; 1 if unweighted), which enters
 // the at-risk and censored counts of the Kaplan-Meier estimator as weighted
-// sums instead of head counts.
+// sums instead of head counts, and the censoring stratum (1, 2, ...; all 1
+// without censstrata()), within which the estimator is computed.
 //
 // Stores the grid (columns: time_max, at-risk count, censored count,
-// 1-censored/at-risk, log-IPC increment) into the external Mata matrix
+// 1-censored/at-risk, log-IPC increment, stratum) into the external Mata matrix
 // ghoshlin__grid (via ghoshlin_store_grid at the bottom of this file) -
 // deliberately never as a Stata matrix (st_matrix() results are capped by
 // matsize - 798 in Stata/IC, 11,000 in SE/MP - which a large number of
@@ -330,33 +361,37 @@ end
 // has consumed it (see the main ghoshlin program).
 // ---------------------------------------------------------------------------
 program define ghoshlin_grid_weights
-	syntax varlist(min=5 max=5)
+	syntax varlist(min=6 max=6)
 	tokenize `varlist'
 	local timevar  `1'
 	local entryvar `2'
 	local termvar  `3'
 	local failvar  `4'
 	local wvar     `5'
+	local strvar   `6'
 
-	mata: ghoshlin_store_grid(st_data(.,"`timevar'"), st_data(.,"`entryvar'"), st_data(.,"`termvar'"), st_data(.,"`failvar'"), st_data(.,"`wvar'"))
+	mata: ghoshlin_store_grid(st_data(.,"`timevar'"), st_data(.,"`entryvar'"), st_data(.,"`termvar'"), st_data(.,"`failvar'"), st_data(.,"`wvar'"), st_data(.,"`strvar'"))
 end
 
 // ---------------------------------------------------------------------------
 // ghoshlin_expand_count
 //
 // For each subject in the current frame, counts how many grid points in
-// the Mata-resident grid (ghoshlin__grid, set by ghoshlin_grid_weights)
-// lie strictly after that subject's own exit time - i.e. how many synthetic
+// the Mata-resident grid (ghoshlin__grid, set by ghoshlin_grid_weights),
+// in the subject's own censoring stratum, lie strictly after that
+// subject's own exit time - i.e. how many synthetic
 // risk-set-extension rows expand() should create for them. Done as a single
 // Mata pass over the grid (ghoshlin_calc_expand_num at the bottom of this
 // file), rather than one frame switch and risk-set scan per subject.
 // ---------------------------------------------------------------------------
 program define ghoshlin_expand_count
-	syntax varlist(min=1 max=1), gen(string)
-	local timevar `varlist'
+	syntax varlist(min=2 max=2), gen(string)
+	tokenize `varlist'
+	local timevar `1'
+	local strvar  `2'
 
 	quietly generate double `gen'=.
-	mata: st_store(., "`gen'", ghoshlin_calc_expand_num_ext(st_data(.,"`timevar'")))
+	mata: st_store(., "`gen'", ghoshlin_calc_expand_num_ext(st_data(.,"`timevar'"), st_data(.,"`strvar'")))
 end
 
 // ---------------------------------------------------------------------------
@@ -364,11 +399,12 @@ end
 //
 // Fills tstart/tstop/weight_c for every synthetic post-terminal-event row
 // created by expand(). Must be called after expand() and sort(id), with
-// three existing variables: each row's own subject-level exit time
+// four existing variables: each row's own subject-level exit time
 // (duplicated across the expansion by expand()), that subject's
-// ghoshlin_expand_count() result (also duplicated), and a 0/1 flag marking
+// ghoshlin_expand_count() result (also duplicated), a 0/1 flag marking
 // the first row of each subject's block (e.g. id!=id[_n-1]) - this avoids
-// ever comparing id itself inside Mata, so id may be numeric or string.
+// ever comparing id itself inside Mata, so id may be numeric or string -
+// and the subject's censoring stratum.
 //
 // Computes, in a single Mata pass (ghoshlin_store_fill at the bottom of
 // this file) against the Mata-resident grid (ghoshlin__grid), each row's
@@ -377,16 +413,17 @@ end
 // the row-by-row cumulative-sum replace logic.
 // ---------------------------------------------------------------------------
 program define ghoshlin_fill_expanded
-	syntax varlist(min=3 max=3), tstart(string) tstop(string) weight(string)
+	syntax varlist(min=4 max=4), tstart(string) tstop(string) weight(string)
 	tokenize `varlist'
 	local timevar   `1'
 	local expandvar `2'
 	local newgrpvar `3'
+	local strvar    `4'
 
 	quietly generate double `tstart'=.
 	quietly generate double `tstop'=.
 	quietly generate double `weight'=.
-	mata: ghoshlin_store_fill_ext(st_data(.,"`timevar'"), st_data(.,"`expandvar'"), st_data(.,"`newgrpvar'"), "`tstart'", "`tstop'", "`weight'")
+	mata: ghoshlin_store_fill_ext(st_data(.,"`timevar'"), st_data(.,"`expandvar'"), st_data(.,"`newgrpvar'"), st_data(.,"`strvar'"), "`tstart'", "`tstop'", "`weight'")
 end
 
 mata:
@@ -491,11 +528,29 @@ void ghoshlin_free_grid()
 // back whatever this call last stored.
 void ghoshlin_store_grid(real colvector t, real colvector entry,
                           real colvector term, real colvector fail,
-                          real colvector w)
+                          real colvector w, real colvector s)
 {
 	external real matrix ghoshlin__grid
+	real matrix    grid, g, sel
+	real colvector codes
+	real scalar    j, maxfup
 
-	ghoshlin__grid = ghoshlin_calc_ipcw(t, entry, term, fail, w, max(t))
+	// one Kaplan-Meier estimator per censoring stratum, stacked by ascending
+	// stratum code (column 6). Every block runs to the overall last follow-up
+	// time, not the stratum's own: a subject with a terminal event stays in
+	// the (pooled) risk set with weight G_s(t)/G_s(X) for as long as G_s(t)>0.
+	// If the stratum's last exit is an event, G_s is carried forward from there;
+	// if it is a censoring, G_s drops to 0 there and the subject's later rows
+	// get a missing weight and are dropped.
+	maxfup = max(t)
+	codes  = uniqrows(s)
+	grid   = J(0, 6, .)
+	for (j=1; j<=rows(codes); j++) {
+		sel  = selectindex(s :== codes[j])
+		g    = ghoshlin_calc_ipcw(t[sel], entry[sel], term[sel], fail[sel], w[sel], maxfup)
+		grid = grid \ (g, J(rows(g), 1, codes[j]))
+	}
+	ghoshlin__grid = grid
 }
 
 // Counts, for each subject's own exit time in `t', how many grid points in
@@ -518,15 +573,28 @@ real colvector ghoshlin_calc_expand_num(real colvector t, real colvector ut)
 	return(en)
 }
 
-// Reads back the grid time column from ghoshlin__grid (set by
-// ghoshlin_store_grid) and delegates to ghoshlin_calc_expand_num, so the
-// Stata-side ghoshlin_expand_count subroutine never has to touch the grid
-// directly.
-real colvector ghoshlin_calc_expand_num_ext(real colvector t)
+// Reads back the grid from ghoshlin__grid (set by ghoshlin_store_grid) and
+// delegates to ghoshlin_calc_expand_num, one censoring stratum at a time, so
+// the Stata-side ghoshlin_expand_count subroutine never has to touch the
+// grid directly.
+real colvector ghoshlin_calc_expand_num_ext(real colvector t, real colvector s)
 {
 	external real matrix ghoshlin__grid
+	real colvector en, ut, code
+	real matrix    info, sel // sel may be 0x0, so not a colvector
+	real scalar    j
 
-	return(ghoshlin_calc_expand_num(t, ghoshlin__grid[.,1]))
+	en   = J(rows(t), 1, .)
+	ut   = ghoshlin__grid[.,1]
+	code = ghoshlin__grid[.,6]
+	info = panelsetup(code, 1)
+	for (j=1; j<=rows(info); j++) {
+		sel = selectindex(s :== code[info[j,1]])
+		if (length(sel)>0) {
+			en[sel] = ghoshlin_calc_expand_num(t[sel], panelsubmatrix(ut, j, info))
+		}
+	}
+	return(en)
 }
 
 // Fills tstart/tstop/weight_c for every row produced by expand() +
@@ -534,20 +602,20 @@ real colvector ghoshlin_calc_expand_num_ext(real colvector t)
 // a subject's block), `en' that subject's expand count (also constant
 // within the block), `newgrp' a 0/1 flag marking the first row of each
 // block. Each subject's block of rows corresponds, in order, to the grid
-// points strictly after their own exit time; this walks that
+// points of their own censoring stratum strictly after their own exit time
+// (`last' is, per row, the position of that stratum's last grid point); this walks that
 // correspondence with a running rank-within-block and a running cumulative
 // log-IPC sum, replacing the previous per-row frlink/frget lookup and
 // cum_log_ipc replace logic.
 void ghoshlin_store_fill(real colvector t, real colvector en, real colvector newgrp,
-                          real colvector ut, real colvector lnipc,
+                          real colvector last, real colvector ut, real colvector lnipc,
                           string scalar tstartname, string scalar tstopname,
                           string scalar weightname)
 {
-	real scalar n, k, i, rank, gidx, csum
+	real scalar n, i, rank, gidx, csum
 	real colvector tstart_out, tstop_out, weight_out
 
 	n = rows(t)
-	k = rows(ut)
 	tstart_out = J(n,1,.)
 	tstop_out  = J(n,1,.)
 	weight_out = J(n,1,.)
@@ -558,7 +626,7 @@ void ghoshlin_store_fill(real colvector t, real colvector en, real colvector new
 		if (newgrp[i]) rank = 1
 		else           rank = rank + 1
 
-		gidx = k - en[i] + rank // this row's position in the grid
+		gidx = last[i] - en[i] + rank // this row's position in the grid
 
 		// Ghosh & Lin (2002) weight G(t)/G(X) with left-continuous G: for a
 		// row (a,b] it is the product of the censoring factors at grid
@@ -588,11 +656,22 @@ void ghoshlin_store_fill(real colvector t, real colvector en, real colvector new
 // Stata-side ghoshlin_fill_expanded subroutine never has to touch the grid
 // directly.
 void ghoshlin_store_fill_ext(real colvector t, real colvector en, real colvector newgrp,
-                              string scalar tstartname, string scalar tstopname,
+                              real colvector s, string scalar tstartname, string scalar tstopname,
                               string scalar weightname)
 {
 	external real matrix ghoshlin__grid
+	real colvector last, code
+	real matrix    info, sel // sel may be 0x0, so not a colvector
+	real scalar    j
 
-	ghoshlin_store_fill(t, en, newgrp, ghoshlin__grid[.,1], ghoshlin__grid[.,5], tstartname, tstopname, weightname)
+	last = J(rows(t), 1, .)
+	code = ghoshlin__grid[.,6]
+	info = panelsetup(code, 1)
+	for (j=1; j<=rows(info); j++) {
+		sel = selectindex(s :== code[info[j,1]])
+		if (length(sel)>0) last[sel] = J(length(sel), 1, info[j,2])
+	}
+
+	ghoshlin_store_fill(t, en, newgrp, last, ghoshlin__grid[.,1], ghoshlin__grid[.,5], tstartname, tstopname, weightname)
 }
 end
